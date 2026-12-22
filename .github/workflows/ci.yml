@@ -42,7 +42,16 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y ffmpeg
       - name: Install FFmpeg on macOS
         if: runner.os == 'macOS'
-        run: command -v ffmpeg >/dev/null || brew install ffmpeg
+        run: |
+          if command -v ffmpeg >/dev/null; then exit 0; fi
+          asset=$([ "$(uname -m)" = "arm64" ] && echo arm64 || echo x64)
+          mkdir -p "$RUNNER_TEMP/ffmpeg"
+          for tool in ffmpeg ffprobe; do
+            curl -fsSL "https://github.com/eugeneware/ffmpeg-static/releases/latest/download/${tool}-darwin-${asset}.gz" \
+              | gunzip > "$RUNNER_TEMP/ffmpeg/$tool"
+            chmod +x "$RUNNER_TEMP/ffmpeg/$tool"
+          done
+          echo "$RUNNER_TEMP/ffmpeg" >> "$GITHUB_PATH"
       - name: Install FFmpeg on Windows
         if: runner.os == 'Windows'
         run: choco install ffmpeg -y --no-progress

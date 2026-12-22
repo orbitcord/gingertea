@@ -25,7 +25,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -79,8 +79,18 @@ enum Message {
     Finished(usize, Result<Vec<PathBuf>, String>),
     Sites(Result<Vec<String>, String>),
     Thumb(u64, Vec<Vec<(u8, u8, u8)>>),
+    Event(Event),
+    EventsClosed,
+    Wake,
     Update(Result<(), String>),
     BackendVersion(String),
+}
+static WAKE: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+/// Wake a running UI loop (used by signal handlers) so it can observe cancellation.
+pub fn wake() {
+    if let Some(wake) = WAKE.get() {
+        wake();
+    }
 }
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
@@ -234,7 +244,7 @@ pub fn run(settings: Settings, initial: String, cancel: Cancel) -> Result<()> {
         jobs: Vec::new(),
         paused: false,
         status: "Paste a link, search, or drop files. Tab enables shortcuts.".into(),
-        history: state::history(),
+        history: Vec::new(),
         sites: Vec::new(),
         form: None,
         browser: None,
@@ -278,10 +288,33 @@ pub fn run(settings: Settings, initial: String, cancel: Cancel) -> Result<()> {
             ));
         });
     }
+    {
+        let wake_tx = app.tx.clone();
+        let _ = WAKE.set(Box::new(move || {
+            let _ = wake_tx.send(Message::Wake);
+        }));
+        let event_tx = app.tx.clone();
+        thread::spawn(move || {
+            loop {
+                match event::read() {
+                    Ok(event) => {
+                        if event_tx.send(Message::Event(event)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        let _ = event_tx.send(Message::EventsClosed);
+                        break;
+                    }
+                }
+            }
+        });
+    }
     if !initial.is_empty() {
         app.load_input(initial)
     }
     let mut was_animating = false;
+    let no_animation = std::env::var_os("GINGERTEA_NO_ANIMATION").is_some();
     loop {
         if cancel.load(Ordering::Relaxed) || app.quit_requested {
             break;
@@ -296,7 +329,10 @@ pub fn run(settings: Settings, initial: String, cancel: Cancel) -> Result<()> {
         {
             app.load_input(url);
         }
-        app.messages();
+        app.messages(None)?;
+        if app.quit_requested {
+            break;
+        }
         app.schedule();
         if app.status != app.last_status {
             app.last_status = app.status.clone();
@@ -314,8 +350,7 @@ pub fn run(settings: Settings, initial: String, cancel: Cancel) -> Result<()> {
             app.toast = None;
             app.dirty = true;
         }
-        app.motion.enabled =
-            app.settings.animations && std::env::var_os("GINGERTEA_NO_ANIMATION").is_none();
+        app.motion.enabled = app.settings.animations && !no_animation;
         let interval = app.motion.interval(Instant::now(), app.busy());
         if interval.is_some_and(|interval| app.last_frame.elapsed() >= interval)
             || was_animating && interval.is_none()
@@ -328,47 +363,24 @@ pub fn run(settings: Settings, initial: String, cancel: Cancel) -> Result<()> {
             app.dirty = false;
             app.last_frame = Instant::now();
         }
-        let wait = interval
-            .map(|interval| {
-                interval
-                    .saturating_sub(app.last_frame.elapsed())
-                    .min(Duration::from_millis(40))
-            })
-            .unwrap_or(Duration::from_millis(40));
-        if event::poll(wait)? {
-            match event::read()? {
-                Event::Key(k) if matches!(k.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
-                    if app.key(k)? {
-                        break;
-                    }
-                    app.dirty = true
-                }
-                Event::Paste(s) => {
-                    app.motion.pasted = Some(Instant::now());
-                    if let Some(form) = app.form.as_ref() {
-                        if app.form_choices(&form.rows[form.selected].0).is_empty()
-                            && app.focus == Some(UiAction::Field(form.selected))
-                        {
-                            let form = app.form.as_mut().unwrap();
-                            for ch in s.chars().filter(|ch| !ch.is_control()) {
-                                crate::text_input::edit(
-                                    &mut form.rows[form.selected].1,
-                                    &mut form.cursor,
-                                    KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
-                                );
-                            }
-                        }
-                    } else {
-                        app.load_input(s);
-                    }
-                    app.dirty = true
-                }
-                Event::Mouse(event) => {
-                    app.mouse(event)?;
-                }
-                Event::Resize(..) => app.dirty = true,
-                _ => (),
-            }
+        // Sleep until the next scheduled frame, deadline, input event, or
+        // worker message. The event reader thread and workers wake this
+        // channel directly, so an idle terminal does no periodic wakeups.
+        let mut wait = interval
+            .map(|interval| interval.saturating_sub(app.last_frame.elapsed()))
+            .unwrap_or(Duration::from_secs(3600));
+        if let Some((at, _)) = &app.pending_url
+            && app.form.is_none()
+        {
+            wait = wait.min(Duration::from_millis(350).saturating_sub(at.elapsed()));
+        }
+        if let Some(at) = app.toast {
+            wait = wait.min(Duration::from_secs(3).saturating_sub(at.elapsed()));
+        }
+        match app.rx.recv_timeout(wait) {
+            Ok(message) => app.messages(Some(message))?,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
     media::shutdown_workers();
@@ -377,7 +389,7 @@ pub fn run(settings: Settings, initial: String, cancel: Cancel) -> Result<()> {
     } // allow workers to reap media children before terminal teardown
     let deadline = Instant::now() + Duration::from_secs(5);
     while app.jobs.iter().any(|j| j.started && !j.done) && Instant::now() < deadline {
-        app.messages();
+        let _ = app.messages(None);
         thread::sleep(Duration::from_millis(30));
     }
     Ok(())
@@ -503,8 +515,16 @@ impl App {
             });
         }
     }
-    fn messages(&mut self) {
-        while let Ok(msg) = self.rx.try_recv() {
+    fn messages(&mut self, first: Option<Message>) -> Result<()> {
+        let mut next = first;
+        loop {
+            let msg = match next.take() {
+                Some(message) => message,
+                None => match self.rx.try_recv() {
+                    Ok(message) => message,
+                    Err(_) => break,
+                },
+            };
             self.dirty = true;
             match msg {
                 Message::Probe(generation, result) => {
@@ -544,6 +564,7 @@ impl App {
                             );
                             let thumbnails = download::thumbnail_urls(&info);
                             if !thumbnails.is_empty() {
+                                let generation = self.generation;
                                 let tx = self.tx.clone();
                                 thread::spawn(move || {
                                     for url in thumbnails.iter().take(4) {
@@ -599,7 +620,9 @@ impl App {
                             }
                         }
                     }
-                    self.history = state::history();
+                    if self.page == Page::History {
+                        self.history = state::history();
+                    }
                     if self.jobs.iter().all(|j| j.done) {
                         self.status = "Queue finished".into();
                         notify("Queue finished");
@@ -617,6 +640,9 @@ impl App {
                         self.thumb = Some(t)
                     }
                 }
+                Message::Event(event) => self.event(event)?,
+                Message::EventsClosed => self.quit_requested = true,
+                Message::Wake => {}
                 Message::BackendVersion(version) => self.backend_version = version,
                 Message::Update(r) => {
                     self.updating = false;
@@ -626,7 +652,45 @@ impl App {
                     }
                 }
             }
+            if self.quit_requested {
+                break;
+            }
         }
+        Ok(())
+    }
+    fn event(&mut self, event: Event) -> Result<()> {
+        match event {
+            Event::Key(k) if matches!(k.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
+                if self.key(k)? {
+                    self.quit_requested = true;
+                }
+                self.dirty = true;
+            }
+            Event::Paste(s) => {
+                self.motion.pasted = Some(Instant::now());
+                if let Some(form) = self.form.as_ref() {
+                    if self.form_choices(&form.rows[form.selected].0).is_empty()
+                        && self.focus == Some(UiAction::Field(form.selected))
+                    {
+                        let form = self.form.as_mut().unwrap();
+                        for ch in s.chars().filter(|ch| !ch.is_control()) {
+                            crate::text_input::edit(
+                                &mut form.rows[form.selected].1,
+                                &mut form.cursor,
+                                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                            );
+                        }
+                    }
+                } else {
+                    self.load_input(s);
+                }
+                self.dirty = true;
+            }
+            Event::Mouse(event) => self.mouse(event)?,
+            Event::Resize(..) => self.dirty = true,
+            _ => {}
+        }
+        Ok(())
     }
     fn enqueue(&mut self, choice: Choice) {
         match self.page {
@@ -1070,13 +1134,13 @@ impl App {
         if self.page == Page::History && !self.editing {
             match k.code {
                 KeyCode::Char('s') => {
-                    if let Some(v) = self.filtered_history().get(self.selected) {
+                    if let Some(v) = self.selected_history() {
                         open(Path::new(v["path"].as_str().unwrap_or("")), true);
                     }
                     return Ok(false);
                 }
                 KeyCode::Char('g') => {
-                    if let Some(v) = self.filtered_history().get(self.selected) {
+                    if let Some(v) = self.selected_history() {
                         let url = v["url"].as_str().unwrap_or("").to_owned();
                         self.page = self.return_page;
                         self.load_input(url);
@@ -1084,14 +1148,15 @@ impl App {
                     return Ok(false);
                 }
                 KeyCode::Char('c') => {
-                    if let Some(v) = self.filtered_history().get(self.selected) {
+                    if let Some(v) = self.selected_history() {
                         clipboard_write(v["url"].as_str().unwrap_or(""));
                     }
                     return Ok(false);
                 }
                 KeyCode::Char('x') => {
-                    if let Some(v) = self.filtered_history().get(self.selected) {
-                        state::forget(v["id"].as_str().unwrap_or(""))?;
+                    if let Some(v) = self.selected_history() {
+                        let id = v["id"].as_str().unwrap_or("").to_owned();
+                        state::forget(&id)?;
                         self.history = state::history();
                     }
                     return Ok(false);
@@ -1348,7 +1413,7 @@ impl App {
             KeyCode::Char('c') => self.options(),
             KeyCode::Char('d') => {
                 if self.page == Page::History {
-                    if let Some(v) = self.filtered_history().get(self.selected) {
+                    if let Some(v) = self.selected_history() {
                         let url = v["url"].as_str().unwrap_or("").to_owned();
                         if !url.is_empty() {
                             self.load_input(url);
@@ -1400,9 +1465,10 @@ impl App {
                     self.files.remove(self.selected);
                     self.selected = self.selected.min(self.files.len().saturating_sub(1));
                 } else if self.page == Page::History
-                    && let Some(v) = self.filtered_history().get(self.selected)
+                    && let Some(v) = self.selected_history()
                 {
-                    state::forget(v["id"].as_str().unwrap_or(""))?;
+                    let id = v["id"].as_str().unwrap_or("").to_owned();
+                    state::forget(&id)?;
                     self.history = state::history();
                 }
             }
@@ -1413,7 +1479,7 @@ impl App {
             }
             KeyCode::Enter => match self.page {
                 Page::History => {
-                    if let Some(v) = self.filtered_history().get(self.selected) {
+                    if let Some(v) = self.selected_history() {
                         open(Path::new(v["path"].as_str().unwrap_or("")), false);
                     }
                 }
@@ -1427,7 +1493,10 @@ impl App {
                 }
             }
             KeyCode::Char('y') => {
-                if let Some(v) = self.filtered_history().get(self.selected) {
+                if self.page != Page::History && self.history.is_empty() {
+                    self.history = state::history();
+                }
+                if let Some(v) = self.selected_history() {
                     clipboard_write(v["url"].as_str().unwrap_or(""));
                 }
             }
@@ -1462,12 +1531,18 @@ impl App {
         }
         Ok(false)
     }
-    fn filtered_history(&self) -> Vec<Value> {
+    fn selected_history(&self) -> Option<&Value> {
+        let index = *self.filtered_history().get(self.selected)?;
+        self.history.get(index)
+    }
+    fn filtered_history(&self) -> Vec<usize> {
         let q = self.input.to_lowercase();
+        let ascii = q.is_ascii();
         self.history
             .iter()
-            .filter(|v| v.to_string().to_lowercase().contains(&q))
-            .cloned()
+            .enumerate()
+            .filter(|(_, v)| history_matches(v, &q, ascii))
+            .map(|(i, _)| i)
             .collect()
     }
     fn item_count(&self) -> usize {
@@ -1475,11 +1550,13 @@ impl App {
             Page::Download => self.entries.len(),
             Page::Files => self.files.len(),
             Page::History => self.filtered_history().len(),
-            Page::Sites => self
-                .sites
-                .iter()
-                .filter(|s| s.to_lowercase().contains(&self.input.to_lowercase()))
-                .count(),
+            Page::Sites => {
+                let q = self.input.to_lowercase();
+                self.sites
+                    .iter()
+                    .filter(|s| s.to_lowercase().contains(&q))
+                    .count()
+            }
         }
     }
     fn open_browser(&mut self, dir: PathBuf) -> Result<()> {
@@ -1540,6 +1617,35 @@ impl App {
 #[path = "presentation.rs"]
 mod presentation;
 
+fn contains_ci(haystack: &str, needle: &str, ascii: bool) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if ascii {
+        let n = needle.as_bytes();
+        haystack
+            .as_bytes()
+            .windows(n.len())
+            .any(|w| w.eq_ignore_ascii_case(n))
+    } else {
+        haystack.to_lowercase().contains(needle)
+    }
+}
+fn history_matches(value: &Value, q: &str, ascii: bool) -> bool {
+    if q.is_empty() {
+        return true;
+    }
+    let Some(fields) = value.as_object() else {
+        return contains_ci(&value.to_string(), q, ascii);
+    };
+    fields.iter().any(|(key, field)| {
+        contains_ci(key, q, ascii)
+            || match field {
+                Value::String(s) => contains_ci(s, q, ascii),
+                other => contains_ci(&other.to_string(), q, ascii),
+            }
+    })
+}
 fn duration(s: f64) -> String {
     format!("{}:{:02}", s as u64 / 60, s as u64 % 60)
 }
@@ -1642,5 +1748,18 @@ mod tests {
             decode_file_url("file:///tmp/My%20File.mp4"),
             "/tmp/My File.mp4"
         );
+    }
+    #[test]
+    fn history_search_matches_values_case_insensitively() {
+        let v = json!({
+            "id": "1",
+            "url": "https://example.com/Watch",
+            "title": "Ginger Tea 42",
+            "path": "/tmp/x.mp4"
+        });
+        assert!(history_matches(&v, "ginger", true));
+        assert!(history_matches(&v, "EXAMPLE.com/watch", true));
+        assert!(history_matches(&v, "42", true));
+        assert!(!history_matches(&v, "coffee", true));
     }
 }

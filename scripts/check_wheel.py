@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 from pathlib import Path
 
 
@@ -20,7 +21,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--asset", required=True)
     args = parser.parse_args()
-    wheels = list(Path("dist").glob("gingertea-0.3.0-*.whl"))
+    version = tomllib.loads(Path("pyproject.toml").read_text())["project"]["version"]
+    wheels = list(Path("dist").glob(f"gingertea-{version}-*.whl"))
     assert len(wheels) == 1, wheels
     wheel = wheels[0].resolve()
     suffix = ".exe" if os.name == "nt" else ""
@@ -40,7 +42,7 @@ def main():
         run(["uv", "tool", "install", "--python", sys.executable, "gingertea==0.2.0"], env)
         assert "gingertea 0.2.0" in run([str(command), "--version"], env)
         run(["uv", "tool", "install", "--force", "--python", sys.executable, str(wheel)], env)
-        assert run([str(command), "--version"], env) == "gingertea 0.3.0"
+        assert run([str(command), "--version"], env) == f"gingertea {version}"
         assert "youtube" in run([str(command), "sites", "youtube"], env).lower()
         setup = run([str(command), "setup"], env)
         for tool in ("yt-dlp", "ffmpeg", "ffprobe", "deno"):

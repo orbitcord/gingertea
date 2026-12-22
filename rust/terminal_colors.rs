@@ -1,42 +1,50 @@
 //! Terminal output adaptation, after drawing: Apple Terminal needs indexed colors.
 use ratatui::{buffer::Buffer, style::Color};
 pub fn truecolor() -> bool {
+    static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHE.get_or_init(detect_truecolor)
+}
+fn detect_truecolor() -> bool {
     let program = std::env::var("TERM_PROGRAM").unwrap_or_default();
     if program == "Apple_Terminal" {
         return false;
     }
     let color = std::env::var("COLORTERM")
         .unwrap_or_default()
-        .to_lowercase();
-    ["truecolor", "24bit"].contains(&color.as_str())
+        .to_ascii_lowercase();
+    color == "truecolor"
+        || color == "24bit"
         || ["iTerm.app", "WezTerm", "ghostty", "vscode"].contains(&program.as_str())
 }
 pub fn indexed(color: Color) -> Color {
     let Color::Rgb(r, g, b) = color else {
         return color;
     };
-    let levels = [0i32, 95, 135, 175, 215, 255];
-    let nearest = |v: u8| {
-        (0..6)
-            .min_by_key(|i| (levels[*i] - v as i32).pow(2))
-            .unwrap()
-    };
-    let ri = nearest(r);
-    let gi = nearest(g);
-    let bi = nearest(b);
-    let cube_distance = (levels[ri] - r as i32).pow(2)
-        + (levels[gi] - g as i32).pow(2)
-        + (levels[bi] - b as i32).pow(2);
-    let gray = (((r as f64 + g as f64 + b as f64) / 3. - 8.) / 10.)
-        .round()
-        .clamp(0., 23.) as i32;
+    let table = nearest_table();
+    let (ri, rd) = table[r as usize];
+    let (gi, gd) = table[g as usize];
+    let (bi, bd) = table[b as usize];
+    let cube_distance = rd + gd + bd;
+    let sum = r as i32 + g as i32 + b as i32;
+    let gray = ((2 * sum - 18).div_euclid(60)).clamp(0, 23);
     let value = 8 + gray * 10;
     let gray_distance =
         (value - r as i32).pow(2) + (value - g as i32).pow(2) + (value - b as i32).pow(2);
     Color::Indexed(if gray_distance < cube_distance {
         232 + gray as u8
     } else {
-        16 + (36 * ri + 6 * gi + bi) as u8
+        16 + (36 * ri + 6 * gi + bi)
+    })
+}
+fn nearest_table() -> &'static [(u8, i32); 256] {
+    static TABLE: std::sync::OnceLock<[(u8, i32); 256]> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let levels = [0i32, 95, 135, 175, 215, 255];
+        std::array::from_fn(|v| {
+            let v = v as i32;
+            let index = (0..6).min_by_key(|i| (levels[*i] - v).pow(2)).unwrap();
+            (index as u8, (levels[index] - v).pow(2))
+        })
     })
 }
 pub fn adapt(buffer: &mut Buffer, rgb: bool) {

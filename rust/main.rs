@@ -124,6 +124,7 @@ fn run() -> Result<()> {
     ctrlc::set_handler(move || {
         c.store(true, Ordering::Relaxed);
         media::shutdown_workers();
+        crate::ui::wake();
     })?;
     let report: Reporter = Arc::new(|s| {
         if !s.is_empty() {

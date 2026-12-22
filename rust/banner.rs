@@ -2,12 +2,15 @@
 use crate::motion;
 use ratatui::{prelude::*, widgets::Paragraph};
 use serde_json::Value;
-use std::sync::OnceLock;
+use std::{
+    collections::HashMap,
+    sync::{Mutex, OnceLock},
+};
 fn branding() -> &'static Value {
     static DATA: OnceLock<Value> = OnceLock::new();
     DATA.get_or_init(|| serde_json::from_str(include_str!("branding.json")).unwrap())
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TeaColors {
     pub background: Color,
     pub foreground: Color,
@@ -19,12 +22,29 @@ pub struct TeaColors {
     pub error: Color,
 }
 pub fn colors(name: &str) -> TeaColors {
+    let cached = color_cache();
+    if let Some(colors) = cached.get(name).or_else(|| cached.get("masala-chai")) {
+        return *colors;
+    }
     let themes = &branding()["themes"];
-    let theme = if themes[name].is_object() {
-        &themes[name]
-    } else {
-        &themes["masala-chai"]
-    };
+    parse_colors(&themes["masala-chai"])
+}
+fn color_cache() -> &'static HashMap<String, TeaColors> {
+    static CACHE: OnceLock<HashMap<String, TeaColors>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        branding()["themes"]
+            .as_object()
+            .map(|themes| {
+                themes
+                    .iter()
+                    .filter(|(_, theme)| theme.is_object())
+                    .map(|(name, theme)| (name.clone(), parse_colors(theme)))
+                    .collect()
+            })
+            .unwrap_or_default()
+    })
+}
+fn parse_colors(theme: &Value) -> TeaColors {
     let get = |key: &str| {
         let hex = theme[key].as_str().unwrap_or("#121212");
         Color::Rgb(
@@ -70,11 +90,7 @@ fn legible(c: Color, bg: Color) -> Color {
     motion::mix(c, toward, 0.8)
 }
 pub fn shape(width: u16) -> Vec<String> {
-    let key = if width >= 72 {
-        "shadow"
-    } else if width >= 54 {
-        "big"
-    } else {
+    let Some(key) = shape_key(width) else {
         return vec![if width < 9 {
             "GINGERTEA".chars().take(width as usize).collect()
         } else {
@@ -94,6 +110,16 @@ pub fn shape(width: u16) -> Vec<String> {
         .iter()
         .map(|v| v.as_str().unwrap().to_owned())
         .collect()
+}
+fn shape_key(width: u16) -> Option<&'static str> {
+    match width {
+        72.. => Some("shadow"),
+        54.. => Some("big"),
+        _ => None,
+    }
+}
+pub fn height(width: u16) -> usize {
+    shape_key(width).map_or(1, |key| branding()[key].as_array().unwrap().len())
 }
 pub fn lines(width: u16, theme: TeaColors, elapsed: u64, animated: bool) -> Vec<Line<'static>> {
     let raw = shape(width);
@@ -182,10 +208,28 @@ pub fn lines(width: u16, theme: TeaColors, elapsed: u64, animated: bool) -> Vec<
         .collect()
 }
 pub fn draw(f: &mut Frame, area: Rect, theme: TeaColors, elapsed: u64, animated: bool) {
-    f.render_widget(
-        Paragraph::new(lines(area.width, theme, elapsed, animated)),
-        area,
-    );
+    let settled = if animated && elapsed < 700 {
+        lines(area.width, theme, elapsed, animated)
+    } else {
+        let mut cache = settled_cache();
+        let key = (area.width, theme);
+        if cache.len() >= 32 && !cache.contains_key(&key) {
+            cache.clear();
+        }
+        cache
+            .entry(key)
+            .or_insert_with(|| lines(area.width, theme, 700, false))
+            .clone()
+    };
+    f.render_widget(Paragraph::new(settled), area);
+}
+type BannerCache = HashMap<(u16, TeaColors), Vec<Line<'static>>>;
+fn settled_cache() -> std::sync::MutexGuard<'static, BannerCache> {
+    static CACHE: OnceLock<Mutex<BannerCache>> = OnceLock::new();
+    CACHE
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 #[cfg(test)]
 mod tests {

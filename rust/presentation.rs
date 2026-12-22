@@ -19,7 +19,7 @@ impl Workspace {
         let logo_height = if short {
             0
         } else {
-            banner::shape(width).len() as u16 + 1
+            banner::height(width) as u16 + 1
         };
         let status_y = area.y + logo_height + u16::from(!short);
         let tabs_y = status_y + 1 + u16::from(!short);
@@ -1859,6 +1859,9 @@ impl App {
             if history { 80 } else { 64 },
             if history { 32 } else { 30 },
         );
+        if dialog.height < 8 || dialog.width < 16 {
+            return;
+        }
         f.render_widget(Clear, dialog);
         f.render_widget(
             Block::bordered()
@@ -1911,27 +1914,42 @@ impl App {
                 field.y,
             ));
         }
-        let rows: Vec<_> = if history {
-            self.filtered_history()
+        let body = Rect::new(r.x, r.y + 4, r.width, r.height.saturating_sub(4));
+        let height = body.height as usize;
+        let offset = if height > 0 && self.selected >= height {
+            self.selected + 1 - height
+        } else {
+            0
+        };
+        let query = self.input.to_lowercase();
+        let ascii = query.is_ascii();
+        let indices = history.then(|| self.filtered_history());
+        let rows: Vec<&str> = if let Some(indices) = &indices {
+            indices
                 .iter()
-                .map(|i| i["title"].as_str().unwrap_or("Untitled").to_owned())
+                .skip(offset)
+                .take(height)
+                .map(|&i| {
+                    self.history
+                        .get(i)
+                        .and_then(|v| v["title"].as_str())
+                        .unwrap_or("Untitled")
+                })
                 .collect()
         } else {
             self.sites
                 .iter()
-                .filter(|site| site.to_lowercase().contains(&self.input.to_lowercase()))
-                .cloned()
+                .filter(|site| contains_ci(site, &query, ascii))
+                .skip(offset)
+                .take(height)
+                .map(String::as_str)
                 .collect()
         };
-        let body = Rect::new(r.x, r.y + 4, r.width, r.height.saturating_sub(4));
-        let mut state = ListState::default().with_selected(Some(self.selected));
+        let selected = self.selected.saturating_sub(offset);
+        let mut state =
+            ListState::default().with_selected((selected < rows.len()).then_some(selected));
         f.render_stateful_widget(
-            List::new(
-                rows.iter()
-                    .map(|s| ListItem::new(s.as_str()))
-                    .collect::<Vec<_>>(),
-            )
-            .highlight_style(
+            List::new(rows.iter().map(|s| ListItem::new(*s)).collect::<Vec<_>>()).highlight_style(
                 Style::default()
                     .bg(if self.editing { p.panel } else { p.primary })
                     .fg(if self.editing {
@@ -1943,8 +1961,7 @@ impl App {
             body,
             &mut state,
         );
-        let offset = state.offset();
-        for row in 0..body.height.min(rows.len().saturating_sub(offset) as u16) {
+        for row in 0..body.height.min(rows.len() as u16) {
             self.hit(
                 Rect::new(body.x, body.y + row, body.width, 1),
                 UiAction::Select(offset + row as usize),

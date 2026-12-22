@@ -337,14 +337,11 @@ pub fn run(mut cmd: Command, cancel: &Cancel, report: &Reporter) -> Result<()> {
             tail.push_str(&line);
             tail.push('\n');
             if tail.len() > 16384 {
-                tail = tail
-                    .chars()
-                    .rev()
-                    .take(8192)
-                    .collect::<String>()
-                    .chars()
-                    .rev()
-                    .collect()
+                let mut cut = tail.len() - 8192;
+                while !tail.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                tail.drain(..cut);
             }
         }
         tail
@@ -356,7 +353,7 @@ pub fn run(mut cmd: Command, cancel: &Cancel, report: &Reporter) -> Result<()> {
         if let Some(s) = child.try_wait()? {
             break s;
         }
-        thread::sleep(Duration::from_millis(30));
+        thread::sleep(Duration::from_millis(10));
     };
     let _ = out.join();
     let error = err.join().unwrap_or_default();
@@ -952,5 +949,17 @@ mod cancellation_tests {
         cancel.store(true, Ordering::Relaxed);
         assert!(thread.join().unwrap().is_err());
         assert!(start.elapsed() < Duration::from_secs(2));
+    }
+    #[test]
+    fn long_multibyte_stderr_keeps_tail() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let report: Reporter = Arc::new(|_| {});
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            "i=0; while [ $i -lt 5000 ]; do printf 'ééééé'; i=$((i+1)); done >&2; printf '\\nmarker\\n' >&2; exit 1",
+        ]);
+        let error = run(cmd, &cancel, &report).unwrap_err().to_string();
+        assert!(error.contains("marker"), "{error}");
     }
 }

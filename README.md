@@ -15,7 +15,7 @@ Rust · Ratatui · yt-dlp · FFmpeg
 
 [Install](#install) · [Usage](#usage) · [Controls](#controls) · [Development](docs/development.md) · [Releases](https://github.com/orbitcord/gingertea/releases)
 
-![Gingertea 0.3.0 terminal interface](docs/gingertea-0.3.0.png)
+![Gingertea terminal interface](docs/gingertea-0.3.0.png)
 
 </div>
 
@@ -98,4 +98,4 @@ gingertea setup
 gingertea
 ```
 
-[Development and checks](docs/development.md) · [0.3.0 release notes](docs/releases/0.3.0.md) · [MIT license](LICENSE)
+[Development and checks](docs/development.md) · [0.3.1 release notes](docs/releases/0.3.1.md) · [MIT license](LICENSE)
